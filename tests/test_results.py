@@ -15,11 +15,11 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from perseval import config
+from perseval import config, download_and_split
 from perseval.data import PerspectivistDataset, PerspectivistSplit, User
 from perseval.results import LocalRun
 from perseval.results.bundle import read_archive, validate_bundle, validate_files
-from perseval.results.context import capture_split, make_context, validate_context
+from perseval.results.context import make_context, validate_context
 from perseval.results.contract import Contract, ProtocolError, canonical_json, checksum_bytes, digest, read_json
 from perseval.results.environment import capture_environment
 from perseval.results.run import REPORT_PATH
@@ -215,17 +215,35 @@ def test_context_detects_test_fingerprint_tampering(dataset):
     with pytest.raises(ProtocolError,match='fingerprint'):validate_context(context)
 
 
-def test_split_seed_captured_at_construction_not_export(dataset,monkeypatch):
-    class Dummy:
-        name='BREXIT'
-        @capture_split
-        def get_splits(self,extended,user_adaptation,named,baseline=False):
-            return 'existing-return'
-    fake=Dummy();monkeypatch.setattr(config,'seed',123)
-    assert fake.get_splits(False,False,False,True)=='existing-return'
-    monkeypatch.setattr(config,'seed',999)
-    assert fake._result_split_definition['seed']==123
-    assert fake._result_split_definition['parameters']==config.dataset_specific_splits['BREXIT']
+def test_export_captures_automatic_split_settings(monkeypatch, tmp_path, make_run):
+    class Rows(list):
+        def __getitem__(self, key):
+            if isinstance(key, str):
+                return [row[key] for row in self]
+            return super().__getitem__(key)
+
+    rows = Rows(
+        {'annotators': user, 'text_id': text, 'annotations': text % 2, 'text': str(text)}
+        for user in range(5) for text in range(20)
+    )
+    monkeypatch.setattr('perseval.data.load_dataset', lambda *args, **kwargs: {'train': rows})
+    monkeypatch.setattr(config, 'seed', 123)
+    settings = {**config.auto_split, 'adaptation_fraction': 0.15}
+    monkeypatch.setattr(config, 'auto_split', settings.copy())
+    dataset = download_and_split('md', user_adaptation='test', extended=False, named=False)
+
+    monkeypatch.setattr(config, 'seed', 999)
+    monkeypatch.setitem(config.auto_split, 'adaptation_fraction', 0.5)
+    context = read_json(dataset.save_result_context(tmp_path / 'context.json').read_bytes())
+    expected = sorted([str(a['user']), str(a['text']), str(a['label'][dataset.label])]
+                      for a in dataset.test_set.annotation)
+    assert context['test_annotations'] == expected
+    predictions = pd.DataFrame(expected, columns=['user_id', 'text_id', 'predictions'])
+    _, _, docs = exported(make_run(dataset=dataset, predictions=predictions), tmp_path)
+    assert docs['run']['configuration']['split'] == {
+        'protocol': 'perseval.get_splits.v1', 'parameters': settings, 'seed': 123,
+        'test_fingerprint': digest(canonical_json(expected)),
+    }
 
 
 def test_offline_context_save_never_downloads(dataset,tmp_path,monkeypatch):

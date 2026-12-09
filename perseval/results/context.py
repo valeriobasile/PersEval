@@ -60,7 +60,7 @@ def capture_split(function):
     @wraps(function)
     def wrapped(self, extended, user_adaptation, named, baseline=False):
         definition = {'protocol':'perseval.get_splits.v1',
-                      'parameters':copy.deepcopy(config.dataset_specific_splits[self.name]),
+                      'parameters':copy.deepcopy(config.auto_split),
                       'seed':config.seed, 'baseline':baseline}
         result = function(self, extended=extended, user_adaptation=user_adaptation, named=named, baseline=baseline)
         self._result_split_definition = definition

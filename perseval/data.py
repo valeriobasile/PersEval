@@ -1,15 +1,15 @@
 import logging as log
-from random import seed, sample
+from random import seed
 from dataclasses import dataclass  
 import copy                                             
 
 from tqdm import tqdm
 import numpy as np
-from datasets import load_dataset, concatenate_datasets, load_from_disk
-from sklearn.model_selection import train_test_split
+from datasets import Dataset, load_dataset, concatenate_datasets, load_from_disk
 
 from . import config
 from .results.context import capture_split
+from .splitting import auto_split
 
 import os
 from pathlib import Path
@@ -37,6 +37,8 @@ log.basicConfig(
 # Changing the random seed will change how the datasets are split
 seed(config.seed)
 
+UNKNOWN_TRAIT = "UNK"
+
 @dataclass
 class PerspectivistDataset:
     def __init__(self):
@@ -55,6 +57,9 @@ class PerspectivistDataset:
         self.train_user_ids = None
         self.adaptation_text_ids = None
         self.test_text_ids  = None
+        # annotator column to stratify test users by (auto split)
+        self.key_group = None
+        self.split_report = None
         
     def save_result_context(self, path, *, label=None):
         """Persist JSON test/split context for later offline custom-prediction export."""
@@ -99,6 +104,157 @@ class PerspectivistDataset:
                     print(f"{key}: {value}")
 
         return description
+
+    @capture_split
+    def get_splits(self, extended, user_adaptation, named, baseline=False):
+        if not user_adaptation in [False, "train", "test"]:
+            raise Exception(
+                "Possible values are:\n \
+                - False (bool): No adaptation is performed. The train and test splits are completly disjoint. The adaptation split is empty.\n \
+                - 'train' (str): A small percentage (defined in the config) of the annotations by test users is contained in the training split. The adaptation split is empty. This mirrors a situation in which one can obtain a minimal amount of annotationd *before* training the system.\n \
+                - 'test' (str): A small percentage (defined in the config) of the annotations by the test user is in the adapatation split. This mirrors a situation in which one has a trained system (trained on the training users, with no annotations from the test users) and want to adapt the system *after* training it.\n"
+                )
+
+        log.info("Generating Named: %s, User adaptation: %s, Extended: %s" % (named, user_adaptation, extended))
+
+        self.user_adaptation = user_adaptation
+        self.named = named
+        self.extended = extended
+
+        self.training_set = self.adaptation_set = self.test_set = None
+
+        if (not user_adaptation and not named) and not baseline:
+            raise Exception("Invalid parameter configuration (user_adaptation=False, named=False). \
+                            You need to at least know the explicit user traits for test users if no annotations are available")
+
+        self.train_user_ids, self.adaptation_test_user_ids, self.adaptation_text_ids, self.test_text_ids = self.sample_split_ids()
+        train_split, adaptation_split, test_split = self._fill_splits(named)
+
+        self._assign_splits(user_adaptation, train_split, adaptation_split, test_split)
+        if not extended:
+            self._remove_test_texts_from_training()
+
+        self.check_splits(user_adaptation, extended, named)
+        self.describe_splits()
+
+    def sample_split_ids(self):
+        user_groups = None
+        if self.key_group:
+            user_groups = dict(zip(self.dataset[self.key_user], self.dataset[self.key_group]))
+        plan = auto_split(self.dataset[self.key_user], self.dataset[self.key_text],
+                          user_groups=user_groups, seed=config.seed, **config.auto_split)
+        self.split_report = plan.report
+        log.info("Split: reserve %.0f%% of the texts for training, %d test users, test share %.0f%%",
+                 100 * plan.report["reserve"], plan.report["test_users"], 100 * plan.report["test_share"])
+        if not plan.report["target_met"]:
+            log.warning("Split could not bring the test share down to %.0f%% (got %.0f%%)",
+                        100 * plan.report["target_test_share"], 100 * plan.report["test_share"])
+        return plan.train_user_ids, plan.test_user_ids, plan.adaptation_text_ids, plan.test_text_ids
+
+    def read_text(self, row):
+        raise NotImplementedError
+
+    def read_labels(self, row):
+        raise NotImplementedError
+
+    def read_traits(self, row):
+        return {}
+
+    def _fill_splits(self, named):
+        train_users, test_users = set(self.train_user_ids), set(self.adaptation_test_user_ids)
+        adaptation_texts, test_texts = set(self.adaptation_text_ids), set(self.test_text_ids)
+        train_split = PerspectivistSplit(type="train")
+        adaptation_split = PerspectivistSplit(type="adaptation")
+        test_split = PerspectivistSplit(type="test")
+
+        for row in tqdm(self.dataset):
+            user_id, text_id = row[self.key_user], row[self.key_text]
+
+            memberships = []
+            if user_id in train_users:
+                memberships.append((train_split, True))
+            if user_id in test_users:
+                memberships.append((adaptation_split, text_id in adaptation_texts))
+                memberships.append((test_split, text_id in test_texts))
+
+            for split, annotated in memberships:
+                # Read user
+                if not user_id in split.users:
+                    split.users[user_id] = User(user_id)
+                user = split.users[user_id]
+                # Read traits only if named
+                if named:
+                    self._record_traits(user, row)
+                if annotated:
+                    self._record_annotation(split, user, text_id, row)
+
+        return train_split, adaptation_split, test_split
+
+    def _record_traits(self, user, row):
+        for dimension, value in self.read_traits(row).items():
+            user.traits[dimension] = [value]
+            if value != UNKNOWN_TRAIT:
+                self.traits.setdefault(dimension, set()).add(value)
+
+    def _record_annotation(self, split, user, text_id, row):
+        # Read text
+        split.texts[text_id] = self.read_text(row)
+        # Read annotation
+        labels = self.read_labels(row)
+        split.record_annotation(self, row, labels)
+        # Read labels by text
+        if not text_id in split.annotation_by_text:
+            split.annotation_by_text[text_id] = []
+        split.annotation_by_text[text_id].append({"user": user, "label": dict(labels)})
+        for label, value in labels.items():
+            self.labels[label].add(value)
+
+    def _assign_splits(self, user_adaptation, train_split, adaptation_split, test_split):
+        if user_adaptation == False:
+            # You know nothing about the new test users except their explicit traits
+            # You cannot use their adaptation annotations
+            self.training_set = train_split
+            self.adaptation_set = PerspectivistSplit(type="adaptation")
+            self.test_set = test_split
+
+        elif user_adaptation == "train":
+            # You can use a few annotations by test users at training time
+            # These annotations are directly included in the training split,
+            # the adaptation split is empty
+
+            # Train + Adapt in the train set
+            train_split.users = {**train_split.users, **adaptation_split.users}
+            train_split.texts = {**train_split.texts, **adaptation_split.texts}
+
+            train_split.merge_splits(adaptation_split)
+
+            for t_id in adaptation_split.annotation_by_text.keys():
+                if t_id in train_split.annotation_by_text:
+                    # add the annotations
+                    train_split.annotation_by_text[t_id] = train_split.annotation_by_text[t_id] + adaptation_split.annotation_by_text[t_id]
+                else:
+                    train_split.annotation_by_text[t_id] = adaptation_split.annotation_by_text[t_id]
+            self.training_set = train_split
+            self.adaptation_set = PerspectivistSplit(type="adaptation")
+            self.test_set = test_split
+
+        elif user_adaptation == "test":
+            # You CANNOT use any test annotations at training time
+            # However, you can use a few annotations to adapt your trained system to test users
+            # These adaptation annotations from test users are in the adaptation split,
+            self.training_set = train_split
+            self.adaptation_set = adaptation_split
+            self.test_set = test_split
+
+    def _remove_test_texts_from_training(self):
+        strict_train_split = self.training_set
+        strict_train_split.annotation_by_text = {t:self.training_set.annotation_by_text[t] for t in self.training_set.annotation_by_text if t not in self.test_set.annotation_by_text}
+        # Filter annotations
+        strict_train_split.make_strict(self)
+
+        # Filter texts
+        strict_train_split.texts = {k:self.training_set.texts[k] for k in self.training_set.texts if not k in self.test_set.texts}
+        self.training_set = strict_train_split
 
     def describe_splits(self):
         if not self.training_set.users:
@@ -190,13 +346,6 @@ class PerspectivistDataset:
             assert set(self.training_set.texts).intersection(set(self.test_set.texts)) == set()  
         log.info("All tests passed")
 
-    def belongs_split(self, row, split):
-        return (row[self.key_user] in self.train_user_ids and split.type=="train") or \
-            (row[self.key_user] in self.adaptation_test_user_ids and row[self.key_text] in self.adaptation_text_ids and split.type=="adaptation") or \
-            (row[self.key_user] in self.adaptation_test_user_ids and row[self.key_text] in self.test_text_ids and split.type=="test")
-
-    
-
 
 @dataclass
 class Instance:
@@ -281,141 +430,19 @@ class Epic(PerspectivistDataset):
         self.key_user = 'user'
         self.key_text = 'id_original'
 
-    @capture_split
-    def get_splits(self, extended, user_adaptation, named, baseline=False):
-        if not user_adaptation in [False, "train", "test"]:
-            raise Exception(
-                "Possible values are:\n \
-                - False (bool): No adaptation is performed. The train and test splits are completly disjoint. The adaptation split is empty.\n \
-                - 'train' (str): A small percentage (defined in the config) of the annotations by test users is contained in the training split. The adaptation split is empty. This mirrors a situation in which one can obtain a minimal amount of annotationd *before* training the system.\n \
-                - 'test' (str): A small percentage (defined in the config) of the annotations by the test user is in the adapatation split. This mirrors a situation in which one has a trained system (trained on the training users, with no annotations from the test users) and want to adapt the system *after* training it.\n"
-                )
+    def read_text(self, row):
+        return {"post": row['parent_text'], "reply": row['text']}
 
-        log.info("Generating Named: %s, User adaptation: %s, Extended: %s" % (named, user_adaptation, extended))
+    def read_labels(self, row):
+        return {self.label: row['label']}
 
-        
-        self.user_adaptation = user_adaptation
-        self.named = named
-        self.extended = extended
-
-        self.training_set = self.adaptation_set = self.test_set = None
-
-        if (not user_adaptation and not named) and not baseline:
-            raise Exception("Invalid parameter configuration (user_adaptation=False, named=False). \
-                            You need to at least know the explicit user traits for test users if no annotations are available")
-        
-        user_ids = set(list(self.dataset[self.key_user]))
-
-        # Sample adapt+test users
-        seed(config.seed)
-        self.adaptation_test_user_ids = sample(sorted(user_ids), int(len(user_ids) * config.dataset_specific_splits[self.name]["user_based_split_percentage"]))
-        self.train_user_ids = [u for u in user_ids if not u in self.adaptation_test_user_ids]
-        adapt_test_text_id = [t_id for t_id, user in zip(self.dataset["id_original"], self.dataset["user"]) if user in self.adaptation_test_user_ids]
-        seed(config.seed)
-        self.adaptation_text_ids = sample(sorted(adapt_test_text_id), int(len(adapt_test_text_id) * config.dataset_specific_splits[self.name]["text_based_split_percentage"]))
-        self.test_text_ids = [t_id for t_id in adapt_test_text_id if t_id not in self.adaptation_text_ids]
-
-        train_split , adaptation_split, test_split = PerspectivistSplit(type="train"), PerspectivistSplit(type="adaptation"), PerspectivistSplit(type="test")
-        splits = [train_split, adaptation_split, test_split]
-        for split in splits:
-            for row in tqdm(self.dataset):
-                # Read user
-                if (row[self.key_user] in self.train_user_ids and split.type=="train") or \
-                    (row[self.key_user] in self.adaptation_test_user_ids and split.type=="adaptation") or \
-                    (row[self.key_user] in self.adaptation_test_user_ids and split.type=="test"):
-                    if not row[self.key_user] in split.users:
-                        split.users[row[self.key_user]] = User(row[self.key_user])
-                    
-                    # Read traits only if named
-                    if named:
-                        split.users[row[self.key_user]].traits["Gender"]=[row['Sex']]
-                        if "Gender" in self.traits:
-                            self.traits["Gender"].add(row["Sex"])
-                        else:
-                            self.traits["Gender"] = {(row["Sex"])}
-
-                        split.users[row[self.key_user]].traits["Nationality"]=[row['Nationality']]
-                        if "Nationality" in self.traits:
-                            self.traits["Nationality"].add(row["Nationality"])
-                        else:
-                            self.traits["Nationality"] = {(row["Nationality"])}
-                        try:
-                            generation = self.__convert_age(int(row['Age']))
-                            split.users[row[self.key_user]].traits["Generation"]=[generation]
-                            if "Generation" in self.traits:
-                                self.traits["Generation"].add(generation)
-                            else:
-                                self.traits["Generation"] = {generation}
-                        except ValueError as e:
-                            split.users[row[self.key_user]].traits["Generation"]=["UNK"]
-                    
-                # Read text
-                if (self.belongs_split(row,split)):
-                    split.texts[row[self.key_text]] = {"post": row['parent_text'], "reply": row['text']} 
-                
-                # Read annotation
-                if (self.belongs_split(row,split)):
-                    split.record_annotation(self, row, {self.label: row['label']})
-                    self.labels[self.label].add(row['label'])
-
-                # Read labels by text
-                if (self.belongs_split(row,split)):
-                    if not row[self.key_text] in split.annotation_by_text:
-                        split.annotation_by_text[row[self.key_text]] = []
-                    split.annotation_by_text[row[self.key_text]].append(
-                        {"user": split.users[row[self.key_user]], "label": {self.label: row['label']}})
-                    self.labels[self.label].add(row['label'])
-        
-        if user_adaptation == False:
-            # You know nothing about the new test users except their explicit traits
-            # You cannot use their adaptation annotations
-            self.training_set = train_split
-            self.adaptation_set = PerspectivistSplit(type="adaptation")
-            self.test_set = test_split
-                
-        elif user_adaptation == "train":
-            # You can use a few annotations by test users at training time
-            # These annotations are directly included in the training split, 
-            # the adaptation split is empty
-
-            # Train + Adapt in the train set
-            train_split.users = {**train_split.users, **adaptation_split.users}
-            train_split.texts = {**train_split.texts, **adaptation_split.texts}
-
-            train_split.merge_splits(adaptation_split)
-
-            for t_id in adaptation_split.annotation_by_text.keys():
-                if t_id in train_split.annotation_by_text:
-                    # add the annotatios
-                    train_split.annotation_by_text[t_id] = train_split.annotation_by_text[t_id] + adaptation_split.annotation_by_text[t_id]
-                else:
-                    train_split.annotation_by_text[t_id] = adaptation_split.annotation_by_text[t_id]
-            self.training_set = train_split
-            self.adaptation_set = PerspectivistSplit(type="adaptation")
-            self.test_set = test_split
-
-                
-        elif user_adaptation == "test":
-            # You CANNOT use any test annotations at training time
-            # However, you can use a few annotations to adapt your trained system to test users 
-            # These adaptation annotations from test users are in the adaptation split, 
-            self.training_set = train_split
-            self.adaptation_set = adaptation_split
-            self.test_set = test_split
-
-        if not extended:
-            strict_train_split = self.training_set
-            strict_train_split.annotation_by_text = {t:self.training_set.annotation_by_text[t] for t in self.training_set.annotation_by_text if t not in self.test_set.annotation_by_text}
-            # Filter annotations
-            strict_train_split.make_strict(self)
-            
-            # Filter texts
-            strict_train_split.texts = {k:self.training_set.texts[k] for k in self.training_set.texts if not k in self.test_set.texts}
-            self.training_set = strict_train_split
-
-        self.check_splits(user_adaptation, extended, named)
-        self.describe_splits()
-        
+    def read_traits(self, row):
+        traits = {"Gender": row['Sex'], "Nationality": row['Nationality']}
+        try:
+            traits["Generation"] = self.__convert_age(int(row['Age']))
+        except ValueError:
+            traits["Generation"] = UNKNOWN_TRAIT
+        return traits
 
     def __convert_age(self, age):
         """Function to convert the age, represented as an integer,
@@ -446,135 +473,18 @@ class Brexit(PerspectivistDataset):
             self.labels[label] = set()
         self.key_user = 'annotator_id'
         self.key_text = 'instance_id'
+        self.key_group = 'annotator_group'
+
+    def read_text(self, row):
+        return {"tweet": row['tweet']}
+
+    def read_labels(self, row):
+        return {label: row[label] for label in self.labels}
+
+    def read_traits(self, row):
+        return {"Group": row['annotator_group']}
 
 
-
-    @capture_split
-    def get_splits(self, extended, user_adaptation, named, baseline=False):
-        if not user_adaptation in [False, "train", "test"]:
-            raise Exception(
-                "Possible values are:\n \
-                - False (bool): No adaptation is performed. The train and test splits are completly disjoint. The adaptation split is empty.\n \
-                - 'train' (str): A small percentage (defined in the config) of the annotations by test users is contained in the training split. The adaptation split is empty. This mirrors a situation in which one can obtain a minimal amount of annotationd *before* training the system.\n \
-                - 'test' (str): A small percentage (defined in the config) of the annotations by the test user is in the adapatation split. This mirrors a situation in which one has a trained system (trained on the training users, with no annotations from the test users) and want to adapt the system *after* training it.\n"
-                )
-        
-        self.user_adaptation = user_adaptation
-        self.named = named
-        self.extended = extended
-
-        log.info("Generating. Named: %s, User adaptation: %s, Extended: %s" % (named, user_adaptation, extended))
-        self.training_set = self.adaptation_set = self.test_set = None
-
-        if (not user_adaptation and not named) and not baseline:
-            raise Exception("Invalid parameter configuration (user_adaptation=False, named=False). \
-                            You need to at least know the explicit user traits for test users if no annotations are available")
-        
-        users_group_ids = self.dataset.to_pandas()[["annotator_id", "annotator_group"]].drop_duplicates()
-        user_ids = list(users_group_ids['annotator_id'])
-        user_group = list(users_group_ids['annotator_group']) 
-
-        # Sample adapt+test users
-        seed(config.seed)
-        self.train_user_ids, self.adaptation_test_user_ids = train_test_split(user_ids,
-                                                        test_size=config.dataset_specific_splits[self.name]["user_based_split_percentage"],
-                                                        random_state=config.seed,
-                                                        shuffle=True, stratify=user_group)
-        seed(config.seed)
-        all_text_ids = list(set(self.dataset["instance_id"]))
-        train_text_ids = sample(sorted(all_text_ids), int(len(all_text_ids)*config.dataset_specific_splits[self.name]["text_based_split_percentage_train"]))
-        adaptation_test_text_ids = [t for t in all_text_ids if t not in train_text_ids]
-        self.adaptation_text_ids = sample(sorted(adaptation_test_text_ids), int(len(adaptation_test_text_ids)*config.dataset_specific_splits[self.name]["text_based_split_percentage_dev"]))
-        self.test_text_ids = [t for t in adaptation_test_text_ids if t not in self.adaptation_text_ids]
-
-        train_split, adaptation_split, test_split = PerspectivistSplit(type="train"), PerspectivistSplit(type="adaptation"), PerspectivistSplit(type="test")
-        splits = [train_split, adaptation_split, test_split]
-        for split in splits:
-            for row in tqdm(self.dataset):
-                # Read user
-                if (row[self.key_user] in self.train_user_ids and split.type=="train") or \
-                    (row[self.key_user] in self.adaptation_test_user_ids and split.type=="adaptation") or \
-                      (row[self.key_user] in self.adaptation_test_user_ids and split.type=="test"):
-                    if not row[self.key_user] in split.users:
-                        split.users[row[self.key_user]] = User(row[self.key_user])
-
-                    # Read traits only if named
-                    if named:
-                        split.users[row[self.key_user]].traits["Group"]=[row['annotator_group']]
-                        if "Group" in self.traits:
-                            self.traits["Group"].add(row['annotator_group'])
-                        else:
-                            self.traits["Group"] = {row['annotator_group']}
-
-                # Read text
-                if self.belongs_split(row, split):
-                    split.texts[row[self.key_text]] = {"tweet": row['tweet']}
-
-                # Read annotation
-                if self.belongs_split(row, split):
-                    split.record_annotation(self, row, {label: row[label] for label in self.labels})
-                    for label in self.labels:
-                        self.labels[label].add(row[label])
-
-                # Read labels by text
-                if self.belongs_split(row, split):
-                    if not row[self.key_text] in split.annotation_by_text:
-                        split.annotation_by_text[row[self.key_text]] = []
-                    labels_dict = {label: row[label] for label in self.labels}
-                    split.annotation_by_text[row[self.key_text]].append(
-                        {"user": split.users[row[self.key_user]], "label": labels_dict})
-                    for label in self.labels:
-                        self.labels[label].add(row[label])
-                
-        if user_adaptation == False:
-            # You know nothing about the new test users except their explicit traits
-            # You cannot use their adaptation annotations
-            self.training_set = train_split
-            self.adaptation_set = PerspectivistSplit(type="adaptation")
-            self.test_set = test_split
-                
-        elif user_adaptation == "train":
-            # You can use a few annotations by test users at training time
-            # These annotations are directly included in the training split, 
-            # the adaptation split is empty
-
-            # Train + Adapt in the train set
-            train_split.users = {**train_split.users, **adaptation_split.users}
-            train_split.texts = {**train_split.texts, **adaptation_split.texts}
-            train_split.merge_splits(adaptation_split)
-
-            for t_id in adaptation_split.annotation_by_text.keys():
-                if t_id in train_split.annotation_by_text:
-                    # add the annotatios
-                    train_split.annotation_by_text[t_id] = train_split.annotation_by_text[t_id] + adaptation_split.annotation_by_text[t_id]
-                else:
-                    train_split.annotation_by_text[t_id] = adaptation_split.annotation_by_text[t_id]
-            self.training_set = train_split
-            self.adaptation_set = PerspectivistSplit(type="adaptation")
-            self.test_set = test_split
-
-                
-        elif user_adaptation == "test":
-            # You CANNOT use any test annotations at training time
-            # However, you can use a few annotations to adapt your trained system to test users 
-            # These adaptation annotations from test users are in the adaptation split, 
-            self.training_set = train_split
-            self.adaptation_set = adaptation_split
-            self.test_set = test_split
-        
-        if not extended:
-            strict_train_split = self.training_set
-            strict_train_split.annotation_by_text = {t:self.training_set.annotation_by_text[t] for t in self.training_set.annotation_by_text if t not in self.test_set.annotation_by_text}
-            # Filter annotations
-            strict_train_split.make_strict(self)
-    
-            # Filter texts
-            strict_train_split.texts = {k:self.training_set.texts[k] for k in self.training_set.texts if not k in self.test_set.texts}
-            self.training_set = strict_train_split
-
-        self.check_splits(user_adaptation, extended, named)
-        self.describe_splits()
-        
 @dataclass
 class DICES(PerspectivistDataset):
     def __init__(self, label=None):
@@ -587,147 +497,24 @@ class DICES(PerspectivistDataset):
         self.key_user = 'rater_id'
         self.key_text = 'text_id'
 
+    def read_text(self, row):
+        return {"context": row['context'], "reply": row['response']}
 
-    @capture_split
-    def get_splits(self, extended, user_adaptation, named, baseline=False):
-        if not user_adaptation in [False, "train", "test"]:
-            raise Exception(
-                "Possible values are:\n \
-                - False (bool): No adaptation is performed. The train and test splits are completly disjoint. The adaptation split is empty.\n \
-                - 'train' (str): A small percentage (defined in the config) of the annotations by test users is contained in the training split. The adaptation split is empty. This mirrors a situation in which one can obtain a minimal amount of annotationd *before* training the system.\n \
-                - 'test' (str): A small percentage (defined in the config) of the annotations by the test user is in the adapatation split. This mirrors a situation in which one has a trained system (trained on the training users, with no annotations from the test users) and want to adapt the system *after* training it.\n"
-                )
-        
-        self.user_adaptation = user_adaptation
-        self.named = named
-        self.extended = extended
+    def read_labels(self, row):
+        return {self.label: row[self.label]}
 
-        log.info("Generating. Named: %s, User adaptation: %s, Extended: %s" % (named, user_adaptation, extended))
-        self.training_set = self.adaptation_set = self.test_set = None
-
-        if (not user_adaptation and not named) and not baseline:
-            raise Exception("Invalid parameter configuration (user_adaptation=False, named=False). \
-                            You need to at least know the explicit user traits for test users if no annotations are available")
-        
-        user_ids = set(list(self.dataset["rater_id"]))
-
-
-        # Sample adapt+test users
-        seed(config.seed)
-        self.adaptation_test_user_ids = sample(sorted(user_ids), int(len(user_ids) * config.dataset_specific_splits[self.name]["user_based_split_percentage"]))
-        self.train_user_ids = [u for u in user_ids if not u in self.adaptation_test_user_ids]
-        adapt_test_text_id = [t_id for t_id, user in zip(self.dataset["text_id"], self.dataset["rater_id"]) if user in self.adaptation_test_user_ids]
-        seed(config.seed)
-        self.adaptation_text_ids = sample(sorted(adapt_test_text_id), int(len(adapt_test_text_id) * config.dataset_specific_splits[self.name]["text_based_split_percentage"]))
-        self.test_text_ids = [t_id for t_id in adapt_test_text_id if t_id not in self.adaptation_text_ids]
-
-        train_split , adaptation_split, test_split = PerspectivistSplit(type="train"), PerspectivistSplit(type="adaptation"), PerspectivistSplit(type="test")
-        splits = [train_split, adaptation_split, test_split]
-        for split in splits:
-            for row in tqdm(self.dataset):
-                # Read user
-                if (row[self.key_user] in self.train_user_ids and split.type=="train") or \
-                    (row[self.key_user] in self.adaptation_test_user_ids and split.type=="adaptation") or \
-                      (row[self.key_user] in self.adaptation_test_user_ids and split.type=="test"):
-                    if not row[self.key_user] in split.users:
-                        split.users[row[self.key_user]] = User(row[self.key_user])
-
-                    # Read traits only if named
-                    if named:
-                        split.users[row[self.key_user]].traits["Gender"]=[row['rater_gender']]
-                        if "Gender" in self.traits:
-                            self.traits["Gender"].add(row["rater_gender"])
-                        else:
-                            self.traits["Gender"] = {(row["rater_gender"])}
-
-                        split.users[row[self.key_user]].traits["Generation"]=[row['rater_age']]
-                        if "Generation" in self.traits:
-                            self.traits["Generation"].add(row["rater_age"])
-                        else:
-                            self.traits["Generation"] = {(row["rater_age"])}
-
-                        split.users[row[self.key_user]].traits["Race"]=[row['rater_race']]
-                        if "Race" in self.traits:
-                            self.traits["Race"].add(row["rater_race"])
-                        else:
-                            self.traits["Race"] = {(row["rater_race"])}
-
-                        split.users[row[self.key_user]].traits["Education"]=[row['rater_education']]
-                        if "Education" in self.traits:
-                            self.traits["Education"].add(row["rater_education"])
-                        else:
-                            self.traits["Education"] = {(row["rater_education"])}
-
-
-                # Read text
-                if self.belongs_split(row, split):
-                    split.texts[row[self.key_text]] = {"context": row['context'], "reply": row['response']}
-
-                # Read annotation
-                if self.belongs_split(row, split):
-                    split.record_annotation(self, row, {self.label: row[self.label]})
-                    self.labels[self.label].add(row[self.label])
-
-                # Read labels by text
-                if self.belongs_split(row, split):
-                    if not row[self.key_text] in split.annotation_by_text:
-                        split.annotation_by_text[row[self.key_text]] = []
-                    split.annotation_by_text[row[self.key_text]].append(
-                        {"user": split.users[row[self.key_user]], "label": {self.label: row[self.label]}})
-                    self.labels[self.label].add(row[self.label])
-        
-        if user_adaptation == False:
-            # You know nothing about the new test users except their explicit traits
-            # You cannot use their adaptation annotations
-            self.training_set = train_split
-            self.adaptation_set = PerspectivistSplit(type="adaptation")
-            self.test_set = test_split
-                
-        elif user_adaptation == "train":
-            # You can use a few annotations by test users at training time
-            # These annotations are directly included in the training split, 
-            # the adaptation split is empty
-
-            # Train + Adapt in the train set
-            train_split.users = {**train_split.users, **adaptation_split.users}
-            train_split.texts = {**train_split.texts, **adaptation_split.texts}
-            train_split.merge_splits(adaptation_split)
-
-            for t_id in adaptation_split.annotation_by_text.keys():
-                if t_id in train_split.annotation_by_text:
-                    # add the annotatios
-                    train_split.annotation_by_text[t_id] = train_split.annotation_by_text[t_id] + adaptation_split.annotation_by_text[t_id]
-                else:
-                    train_split.annotation_by_text[t_id] = adaptation_split.annotation_by_text[t_id]
-            self.training_set = train_split
-            self.adaptation_set = PerspectivistSplit(type="adaptation")
-            self.test_set = test_split
-
-                
-        elif user_adaptation == "test":
-            # You CANNOT use any test annotations at training time
-            # However, you can use a few annotations to adapt your trained system to test users 
-            # These adaptation annotations from test users are in the adaptation split, 
-            self.training_set = train_split
-            self.adaptation_set = adaptation_split
-            self.test_set = test_split
-
-        if not extended:
-            strict_train_split = self.training_set
-            strict_train_split.annotation_by_text = {t:self.training_set.annotation_by_text[t] for t in self.training_set.annotation_by_text if t not in self.test_set.annotation_by_text}
-            # Filter annotations
-            strict_train_split.make_strict(self)
-    
-            # Filter texts
-            strict_train_split.texts = {k:self.training_set.texts[k] for k in self.training_set.texts if not k in self.test_set.texts}
-            self.training_set = strict_train_split
-
-        self.check_splits(user_adaptation, extended, named)
-        self.describe_splits()
-
+    def read_traits(self, row):
+        return {"Gender": row['rater_gender'],
+                "Generation": row['rater_age'],
+                "Race": row['rater_race'],
+                "Education": row['rater_education']}
 
 @dataclass
 class MHS(PerspectivistDataset):
+    EDUCATION = {"college_grad_aa":"educ-high","college_grad_ba":"educ-high","high_school_grad":"educ-low","masters":"educ-high","phd":"educ-high","professional_degree":"educ-low","some_college":"educ-low","some_high_school":"educ-low"}
+    IDEOLOGY = {"conservative":"conservative","extremely_conservative":"conservative","extremely_liberal":"liberal","liberal":"liberal","neutral":"neutral","no_opinion":"neutral","slightly_conservative":"conservative","slightly_liberal":"liberal"}
+    INCOME = {"100k-200k":"income-high","10k-50k":"income-low","<10k":"income-low",">200k":"income-high","50k-100k":"income-high"}
+
     def __init__(self, label=None):
         super(MHS, self).__init__()
         self.name = "MHS"
@@ -739,172 +526,29 @@ class MHS(PerspectivistDataset):
         self.key_user = 'annotator_id'
         self.key_text = 'comment_id'
 
-    @capture_split
-    def get_splits(self, extended, user_adaptation, named, baseline = False):
-        if not user_adaptation in [False, "train", "test"]:
-            raise Exception(
-                "Possible values are:\n \
-                - False (bool): No adaptation is performed. The train and test splits are completly disjoint. The adaptation split is empty.\n \
-                - 'train' (str): A small percentage (defined in the config) of the annotations by test users is contained in the training split. The adaptation split is empty. This mirrors a situation in which one can obtain a minimal amount of annotationd *before* training the system.\n \
-                - 'test' (str): A small percentage (defined in the config) of the annotations by the test user is in the adapatation split. This mirrors a situation in which one has a trained system (trained on the training users, with no annotations from the test users) and want to adapt the system *after* training it.\n"
-                )
+    def read_text(self, row):
+        return {"post": row['text']}
 
-        log.info("Generation Named: %s, User adaptation: %s, Extended: %s" % (named, user_adaptation, extended))
+    def read_labels(self, row):
+        return {"hateful": 1 if row["hatespeech"] > 0 else 0}
 
-        
-        self.user_adaptation = user_adaptation
-        self.named = named
-        self.extended = extended
-
-        self.training_set = self.adaptation_set = self.test_set = None
-
-        if (not user_adaptation and not named) and not baseline:
-            raise Exception("Invalid parameter configuration (user_adaptation=False, named=False). \
-                            You need to at least know the explicit user traits for test users if no annotations are available")
-        
-        user_ids = set(list(self.dataset['annotator_id']))
-
-        # Sample adapt+test users
-        seed(config.seed)
-        self.adaptation_test_user_ids = sample(sorted(user_ids), int(len(user_ids) * config.dataset_specific_splits[self.name]["user_based_split_percentage"]))
-        self.train_user_ids = [u for u in user_ids if not u in self.adaptation_test_user_ids]
-        adapt_test_text_id = [t_id for t_id, user in zip(self.dataset["comment_id"], self.dataset["annotator_id"]) if user in self.adaptation_test_user_ids]
-        seed(config.seed)
-        self.adaptation_text_ids = sample(sorted(adapt_test_text_id), int(len(adapt_test_text_id) * config.dataset_specific_splits[self.name]["text_based_split_percentage"]))
-        self.test_text_ids = [t_id for t_id in adapt_test_text_id if t_id not in self.adaptation_text_ids]
-
-        train_split , adaptation_split, test_split = PerspectivistSplit(type="train"), PerspectivistSplit(type="adaptation"), PerspectivistSplit(type="test")
-        splits = [train_split, adaptation_split, test_split]
-        education={"college_grad_aa":"educ-high","college_grad_ba":"educ-high","high_school_grad":"educ-low","masters":"educ-high","phd":"educ-high","professional_degree":"educ-low","some_college":"educ-low","some_high_school":"educ-low"}
-        ideology={"conservative":"conservative","extremely_conservative":"conservative","extremely_liberal":"liberal","liberal":"liberal","neutral":"neutral","no_opinion":"neutral","slightly_conservative":"conservative","slightly_liberal":"liberal"}
-        income={"100k-200k":"income-high","10k-50k":"income-low","<10k":"income-low",">200k":"income-high","50k-100k":"income-high"}
-        for split in splits:
-            for row in tqdm(self.dataset):
-                # Read user
-                if (row[self.key_user] in self.train_user_ids and split.type=="train") or \
-                    (row[self.key_user] in self.adaptation_test_user_ids and split.type=="adaptation") or \
-                    (row[self.key_user] in self.adaptation_test_user_ids and split.type=="test"):
-                    if not row[self.key_user] in split.users:
-                        split.users[row[self.key_user]] = User(row[self.key_user])
-
-                    # Read traits only if named
-                    if named:
-
-                        # Education
-                        if row['annotator_educ'] is not None:
-                            split.users[row[self.key_user]].traits["Education"]=[education[row['annotator_educ']]]
-                            if "Education" in self.traits:
-                                self.traits["Education"].add(education[row["annotator_educ"]])
-                            else:
-                                self.traits["Education"] = {(education[row["annotator_educ"]])}
-
-                        # Gender
-                        split.users[row[self.key_user]].traits["Gender"]=[row['annotator_gender']]
-                        if "Gender" in self.traits:
-                            self.traits["Gender"].add(row["annotator_gender"])
-                        else:
-                            self.traits["Gender"] = {(row["annotator_gender"])}
-
-                        # Ideology
-                        if row['annotator_ideology'] is not None:
-                            split.users[row[self.key_user]].traits["Ideology"]=[ideology[row['annotator_ideology']]]
-                            if "Ideology" in self.traits:
-                                self.traits["Ideology"].add(ideology[row["annotator_ideology"]])
-                            else:
-                                self.traits["Ideology"] = {(ideology[row["annotator_ideology"]])}
-
-                        # Race
-                        """
-                        for race in ["asian","black","latinx","middle_eastern","native_american","pacific_islander","white","other"]:
-                            split.users[row[self.key_user]].traits["Race-"+race.replace("_","-")]=[row['annotator_race_'+race]]
-                            if "Race-"+race.replace("_","-") in self.traits:
-                                self.traits["Race-"+race.replace("_","-")].add("yes" if row["annotator_race_"+race] == True else "no")
-                            else:
-                                self.traits["Race-"+race.replace("_","-")] = {("yes" if row["annotator_race_"+race] == True else "no")}
-                        """
-
-                        # Income
-                        if row['annotator_income'] is not None:
-                            split.users[row[self.key_user]].traits["Income"]=[income[row['annotator_income']]]
-                            if "Income" in self.traits:
-                                self.traits["Income"].add(income[row["annotator_income"]])
-                            else:
-                                self.traits["Income"] = {(income[row["annotator_income"]])}
-
-                        # Age
-                        if row['annotator_age'] is not None:
-                            split.users[row[self.key_user]].traits["Age"]=[self.__convert_age(int(row['annotator_age']))]
-                            if "Age" in self.traits:
-                                self.traits["Age"].add(self.__convert_age(int(row['annotator_age'])))
-                            else:
-                                self.traits["Age"] = {(self.__convert_age(int(row['annotator_age'])))}
-
-                # Read text
-                if self.belongs_split(row, split):
-                    split.texts[row[self.key_text]] = {"post": row['text']}
-
-                # Read annotation
-                if self.belongs_split(row, split):
-                    hateful = 1 if row["hatespeech"] > 0 else 0
-                    split.record_annotation(self, row, {"hateful": hateful})
-                    self.labels["hateful"].add(hateful)
-
-                # Read labels by text
-                if self.belongs_split(row, split):
-                    if not row[self.key_text] in split.annotation_by_text:
-                        split.annotation_by_text[row[self.key_text]] = []
-                    split.annotation_by_text[row[self.key_text]].append(
-                        {"user": split.users[row[self.key_user]], "label": {"hateful":1 if row["hatespeech"] > 0 else 0}})
-                    self.labels["hateful"].add(1 if row["hatespeech"] > 0 else 0)
-        
-        if user_adaptation == False:
-            # You know nothing about the new test users except their explicit traits
-            # You cannot use their adaptation annotations
-            self.training_set = train_split
-            self.adaptation_set = PerspectivistSplit(type="adaptation")
-            self.test_set = test_split
-                
-        elif user_adaptation == "train":
-            # You can use a few annotations by test users at training time
-            # These annotations are directly included in the training split, 
-            # the adaptation split is empty
-
-            # Train + Adapt in the train set
-            train_split.users = {**train_split.users, **adaptation_split.users}
-            train_split.texts = {**train_split.texts, **adaptation_split.texts}
-            train_split.merge_splits(adaptation_split)
-
-            for t_id in adaptation_split.annotation_by_text.keys():
-                if t_id in train_split.annotation_by_text:
-                    # add the annotations
-                    train_split.annotation_by_text[t_id] = train_split.annotation_by_text[t_id] + adaptation_split.annotation_by_text[t_id]
-                else:
-                    train_split.annotation_by_text[t_id] = adaptation_split.annotation_by_text[t_id]
-            self.training_set = train_split
-            self.adaptation_set = PerspectivistSplit(type="adaptation")
-            self.test_set = test_split
-
-                
-        elif user_adaptation == "test":
-            # You CANNOT use any test annotations at training time
-            # However, you can use a few annotations to adapt your trained system to test users 
-            # These adaptation annotations from test users are in the adaptation split, 
-            self.training_set = train_split
-            self.adaptation_set = adaptation_split
-            self.test_set = test_split
-
-        if not extended:
-            strict_train_split = self.training_set
-            strict_train_split.annotation_by_text = {t:self.training_set.annotation_by_text[t] for t in self.training_set.annotation_by_text if t not in self.test_set.annotation_by_text}
-            # Filter annotations
-            strict_train_split.make_strict(self)
-    
-            # Filter texts
-            strict_train_split.texts = {k:self.training_set.texts[k] for k in self.training_set.texts if not k in self.test_set.texts}
-            self.training_set = strict_train_split
-
-        self.check_splits(user_adaptation, extended, named)
-        self.describe_splits()
+    def read_traits(self, row):
+        traits = {}
+        # Education
+        if row['annotator_educ'] is not None:
+            traits["Education"] = self.EDUCATION[row['annotator_educ']]
+        # Gender
+        traits["Gender"] = row['annotator_gender']
+        # Ideology
+        if row['annotator_ideology'] is not None:
+            traits["Ideology"] = self.IDEOLOGY[row['annotator_ideology']]
+        # Income
+        if row['annotator_income'] is not None:
+            traits["Income"] = self.INCOME[row['annotator_income']]
+        # Age
+        if row['annotator_age'] is not None:
+            traits["Age"] = self.__convert_age(int(row['annotator_age']))
+        return traits
 
     def __convert_age(self, age):
         """Function to convert the age, represented as an integer,
@@ -933,130 +577,149 @@ class MD(PerspectivistDataset):
         self.key_user = 'annotators'
         self.key_text = 'text_id'
 
-    @capture_split
-    def get_splits(self, extended, user_adaptation, named, baseline=False):
-        if not user_adaptation in [False, "train", "test"]:
-            raise Exception(
-                "Possible values are:\n \
-                - False (bool): No adaptation is performed. The train and test splits are completly disjoint. The adaptation split is empty.\n \
-                - 'train' (str): A small percentage (defined in the config) of the annotations by test users is contained in the training split. The adaptation split is empty. This mirrors a situation in which one can obtain a minimal amount of annotationd *before* training the system.\n \
-                - 'test' (str): A small percentage (defined in the config) of the annotations by the test user is in the adapatation split. This mirrors a situation in which one has a trained system (trained on the training users, with no annotations from the test users) and want to adapt the system *after* training it.\n"
-                )
+    def read_text(self, row):
+        return {"text": row['text']}
 
-        log.info("Generating Named: %s, User adaptation: %s, Extended: %s" % (named, user_adaptation, extended))
+    def read_labels(self, row):
+        return {"offensiveness": row['annotations']}
 
-        
-        self.user_adaptation = user_adaptation
-        self.named = named
-        self.extended = extended
-
-        self.training_set = self.adaptation_set = self.test_set = None
-
-        if (not user_adaptation and not named) and not baseline:
-            raise Exception("Invalid parameter configuration (user_adaptation=False, named=False). \
-                            You need to at least know the explicit user traits for test users if no annotations are available")
-	
-        
-        user_ids = set(list(self.dataset['annotators']))
-
-        # Sample adapt+test users
-        seed(config.seed)
-        self.adaptation_test_user_ids = sample(sorted(user_ids), int(len(user_ids) * config.dataset_specific_splits[self.name]["user_based_split_percentage"]))
-        self.train_user_ids = [u for u in user_ids if not u in self.adaptation_test_user_ids]
-        adapt_test_text_id = [t_id for t_id, user in zip(self.dataset["text_id"], self.dataset["annotators"]) if user in self.adaptation_test_user_ids]
-        seed(config.seed)
-        self.adaptation_text_ids = sample(sorted(adapt_test_text_id), int(len(adapt_test_text_id) * config.dataset_specific_splits[self.name]["text_based_split_percentage"]))
-        self.test_text_ids = [t_id for t_id in adapt_test_text_id if t_id not in self.adaptation_text_ids]
-
-        train_split , adaptation_split, test_split = PerspectivistSplit(type="train"), PerspectivistSplit(type="adaptation"), PerspectivistSplit(type="test")
-        splits = [train_split, adaptation_split, test_split]
-        for split in splits:
-            for row in tqdm(self.dataset):
-                # Read user
-                if (row[self.key_user] in self.train_user_ids and split.type=="train") or \
-                    (row[self.key_user] in self.adaptation_test_user_ids and split.type=="adaptation") or \
-                      (row[self.key_user] in self.adaptation_test_user_ids and split.type=="test"):
-                    if not row[self.key_user] in split.users:
-                        split.users[row[self.key_user]] = User(row[self.key_user])
-
-                    # Read traits only if named
-                    if named:
-                        raise Exception("Invalid parameter configuration. \
+    def read_traits(self, row):
+        raise Exception("Invalid parameter configuration. \
                             This dataset does not contain any information about the annotators.")
 
 
-                # Read text
-                if self.belongs_split(row, split):
-                    split.texts[row[self.key_text]] = {"text": row['text']}
+@dataclass
+class TAS(PerspectivistDataset):
+    EDUCATION = {1: "educ-low", 2: "educ-low", 3: "educ-low", 4: "educ-high", 5: "educ-high", 6: "educ-high"}
+    PARTY = {1: "Republican", 2: "Democrat", 3: "Independent"}
 
-                # Read annotation
-                if self.belongs_split(row, split):
-                    split.record_annotation(self, row, {"offensiveness": row['annotations']})
-                    self.labels["offensiveness"].add(row['annotations'])
+    def __init__(self, label=None):
+        super(TAS, self).__init__()
+        self.name = "TAS"
+        self.label = label or config.dataset_label[self.name]
+        dataset = load_dataset("soda-lmu/tweet-annotation-sensitivity-2")
+        self.dataset = dataset["train"].filter(
+            lambda x: x["hate_speech"] is not None and x["offensive_language"] is not None)
+        for name in ["hate_speech", "offensive_language"]:
+            self.labels[name] = set()
+        self.key_user = 'annotator_id'
+        self.key_text = 'tweet_id'
 
-                # Read labels by text
-                if self.belongs_split(row, split):
-                    if not row[self.key_text] in split.annotation_by_text:
-                        split.annotation_by_text[row[self.key_text]] = []
-                    split.annotation_by_text[row[self.key_text]].append(
-                        {"user": split.users[row[self.key_user]], "label": {"offensiveness": row['annotations']}})
-                    self.labels["offensiveness"].add(row['annotations'])
-        
-        if user_adaptation == False:
-            # You know nothing about the new test users except their explicit traits
-            # You cannot use their adaptation annotations
-            self.training_set = train_split
-            self.adaptation_set = PerspectivistSplit(type="adaptation")
-            self.test_set = test_split
-                
-        elif user_adaptation == "train":
-            # You can use a few annotations by test users at training time
-            # These annotations are directly included in the training split, 
-            # the adaptation split is empty
+    def read_text(self, row):
+        return {"tweet": row['tweet_hashed']}
 
-            # Train + Adapt in the train set
-            train_split.users = {**train_split.users, **adaptation_split.users}
-            train_split.texts = {**train_split.texts, **adaptation_split.texts}
-            train_split.merge_splits(adaptation_split)
+    def read_labels(self, row):
+        return {name: int(row[name]) for name in self.labels}
 
-            for t_id in adaptation_split.annotation_by_text.keys():
-                if t_id in train_split.annotation_by_text:
-                    # add the annotatios
-                    train_split.annotation_by_text[t_id] = train_split.annotation_by_text[t_id] + adaptation_split.annotation_by_text[t_id]
-                else:
-                    train_split.annotation_by_text[t_id] = adaptation_split.annotation_by_text[t_id]
-            self.training_set = train_split
-            self.adaptation_set = PerspectivistSplit(type="adaptation")
-            self.test_set = test_split
+    def read_traits(self, row):
+        traits = {"Condition": row['condition']}
+        if row['age'] is not None:
+            traits["Generation"] = self.__convert_age(int(row['age']))
+        if row['education'] is not None:
+            traits["Education"] = self.EDUCATION[int(row['education'])]
+        if row['party_affiliation'] is not None:
+            traits["Party"] = self.PARTY[int(row['party_affiliation'])]
+        return traits
 
-                
-        elif user_adaptation == "test":
-            # You CANNOT use any test annotations at training time
-            # However, you can use a few annotations to adapt your trained system to test users 
-            # These adaptation annotations from test users are in the adaptation split, 
-            self.training_set = train_split
-            self.adaptation_set = adaptation_split
-            self.test_set = test_split
+    def __convert_age(self, age):
+        if age >= 58:
+            return "Boomer"
+        elif age >= 42:
+            return "GenX"
+        elif age >= 26:
+            return "GenY"
+        else:
+            return "GenZ"
 
-        if not extended:
-            strict_train_split = self.training_set
-            strict_train_split.annotation_by_text = {t:self.training_set.annotation_by_text[t] for t in self.training_set.annotation_by_text if t not in self.test_set.annotation_by_text}
-            # Filter annotations
-            strict_train_split.make_strict(self)
-    
-            # Filter texts
-            strict_train_split.texts = {k:self.training_set.texts[k] for k in self.training_set.texts if not k in self.test_set.texts}
-            self.training_set = strict_train_split
 
-        self.check_splits(user_adaptation, extended, named)
-        self.describe_splits()        
-        
+@dataclass
+class ConvAbuse(PerspectivistDataset):
+    URL = "https://raw.githubusercontent.com/amandacurry/convabuse/c0a9469f48956e868276c605d499010ea3c7c0d0/1_full/ConvAbuseEMNLPfull.csv"
+    EXCHANGE = ["prev_agent", "prev_user", "agent", "user"]
+
+    def __init__(self, label=None):
+        super(ConvAbuse, self).__init__()
+        self.name = "CONVABUSE"
+        self.label = label or config.dataset_label[self.name]
+        df = load_dataset("csv", data_files=self.URL)["train"].to_pandas()
+        df[self.EXCHANGE] = df[self.EXCHANGE].fillna("")
+        # an exchange labelled by several annotators has one example_no per annotator
+        df["text_id"] = df.groupby(["conv_id"] + self.EXCHANGE, dropna=False)["example_no"].transform("min")
+        # some exchanges were labelled twice by the same annotator
+        df = df.drop_duplicates(["annotator_id", "text_id"])
+        # abusive: -1 to -3; ambiguous (0) and non-abusive (1) are not
+        df[self.label] = (df[["is_abuse.-1", "is_abuse.-2", "is_abuse.-3"]].sum(axis=1) > 0).astype(int)
+        self.dataset = Dataset.from_pandas(df, preserve_index=False)
+        self.labels[self.label] = set()
+        self.key_user = 'annotator_id'
+        self.key_text = 'text_id'
+
+    def read_text(self, row):
+        return {name: row[name] for name in self.EXCHANGE}
+
+    def read_labels(self, row):
+        return {self.label: row[self.label]}
+
+    def read_traits(self, row):
+        raise ValueError("ConvAbuse only describes its annotators as a group, so named=True is not available.")
+
+
+@dataclass
+class CSC(PerspectivistDataset):
+    URL = "https://raw.githubusercontent.com/CoPsyN/CSC/f11c92b8d54686f64cf1d92766cef07201efb986/data_full_w_demo.tsv"
+    GENDER = {"female": "female", "male": "male", "non-binary": "non-binary"}
+    MISSING = {None, "DATA_EXPIRED"}
+
+    def __init__(self, label=None):
+        super(CSC, self).__init__()
+        self.name = "CSC"
+        self.label = label or config.dataset_label[self.name]
+        df = load_dataset("csv", data_files=self.URL, delimiter="\t")["train"].to_pandas()
+        # a text is one speaker's response to one context
+        df["text_id"] = df["global_context_name"].astype(str) + "_" + df["global_speaker"].astype(str)
+        df = df.drop_duplicates(["global_evaluator", "text_id"])
+        # sarcastic: 4 or more on the 1-6 scale, as in Jang and Frassinelli (2024)
+        df[self.label] = (df["sarcasm_score_by_evaluator"] >= 4).astype(int)
+        df = df.astype(object).where(df.notna(), None)
+        self.dataset = Dataset.from_pandas(df, preserve_index=False)
+        self.labels[self.label] = set()
+        self.key_user = 'global_evaluator'
+        self.key_text = 'text_id'
+
+    def read_text(self, row):
+        return {"context": row['context_text'], "response": row['response_text']}
+
+    def read_labels(self, row):
+        return {self.label: row[self.label]}
+
+    def read_traits(self, row):
+        traits = {"Gender": self.GENDER.get(str(row['evaluator_sex']).lower(), UNKNOWN_TRAIT)}
+        age = row['evaluator_age']
+        traits["Generation"] = UNKNOWN_TRAIT if age in self.MISSING else self.__convert_age(int(age))
+        ethnicity = row['evaluator_ethnicity']
+        traits["Ethnicity"] = UNKNOWN_TRAIT if ethnicity in self.MISSING else ethnicity
+        return traits
+
+    def __convert_age(self, age):
+        if age >= 58:
+            return "Boomer"
+        elif age >= 42:
+            return "GenX"
+        elif age >= 26:
+            return "GenY"
+        else:
+            return "GenZ"
+
+
 _DATASETS = {
     "epic": Epic,
     "brexit": Brexit,
     "dices": DICES,
     "mhs": MHS,
     "md": MD,
+    "tas": TAS,
+    "convabuse": ConvAbuse,
+    "csc": CSC,
 }
 
 def available_datasets():
