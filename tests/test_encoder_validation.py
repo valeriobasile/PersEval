@@ -1,5 +1,7 @@
 """Offline validation splitting and real checkpoint-restoration regression tests."""
 import copy
+import json
+import tarfile
 import re
 from types import SimpleNamespace
 
@@ -119,9 +121,11 @@ def tiny_encoder(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(config, "model_config", model_config)
     monkeypatch.setattr(config, "prediction_dir", str(tmp_path / "predictions"))
+    monkeypatch.setattr(config, "output_root", tmp_path / "outputs")
     monkeypatch.setattr(config, "validation_percentage", 0.1)
     dataset = SimpleNamespace(
         name="EPIC", named=True, user_adaptation=False, extended=False, traits={},
+        labels={"irony": {0, 1}}, available_labels=lambda: ["irony"],
         training_set=make_split("train", range(20)),
         adaptation_set=make_split("adaptation", []),
         test_set=make_split("test", range(100, 102)),
@@ -132,6 +136,25 @@ def tiny_encoder(monkeypatch, tmp_path):
         yield encoder.PerspectivistEncoder("roberta-base", dataset, "irony"), dataset
     finally:
         torch.set_num_threads(previous_threads)
+
+
+@pytest.mark.parametrize("name,label,classes", [
+    ("DICES", "Q2_harmful_content_overall", {0, 1, 2}),
+    ("BREXIT", "offensiveness", {0, 1}),
+    ("MD", "offensiveness", {0, 1}),
+])
+def test_classifier_uses_dataset_label_count(tiny_encoder, monkeypatch, name, label, classes):
+    _, dataset = tiny_encoder
+    dataset.name, dataset.labels = name, {label: classes}
+    requested = {}
+
+    def load_model(model_id, **kwargs):
+        requested.update(kwargs)
+        return SimpleNamespace(config=SimpleNamespace(**kwargs))
+
+    monkeypatch.setattr(encoder.AutoModelForSequenceClassification, "from_pretrained", load_model)
+    model = encoder.PerspectivistEncoder("roberta-base", dataset, label)
+    assert requested["num_labels"] == model.model.config.num_labels == len(classes)
 
 
 @pytest.mark.parametrize("validation_percentage,validation_count,save_total_limit",
@@ -193,6 +216,20 @@ def test_training_restores_earlier_best_checkpoint_and_predicts_on_test(
     predictions = pd.read_csv(f"{config.prediction_dir}/predictions_EPIC_True_False_False.csv")
     assert len(predictions) == len(dataset.test_set.annotation)
     assert set(predictions["text_id"]) == {100, 101}
+    assert model.last_run is not None, model.last_run_error
+    bundle = model.last_run.export_result(config.output_root / "exports")
+    with tarfile.open(bundle) as archive:
+        run = json.load(archive.extractfile("run.json"))
+    training = run["configuration"]["hyperparameters"]["training"]
+    assert training["metric_for_best_model"] == "eval_f1"
+    assert training["load_best_model_at_end"] is True
+    assert training["validation"] == {
+        "unit": "annotation",
+        "fraction": validation_percentage or config.validation_percentage,
+        "training_instances": 40 - validation_count,
+        "validation_instances": validation_count,
+    }
+    np.testing.assert_array_equal(training["loss"]["class_weights"], expected_weights)
     for name in ("training_set", "adaptation_set", "test_set"):
         before, after = getattr(original, name), getattr(dataset, name)
         assert before.annotation == after.annotation

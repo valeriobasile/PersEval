@@ -12,6 +12,9 @@ from sklearn.utils import compute_class_weight
 import numpy as np
 
 from .. import config
+from ..results.context import retain_selection
+from ..results.environment import now
+from ..results.integration import begin_model_run, finish_model_run, training_parameters, model_revision
 
 
 def _split_training_indices(annotations, validation_percentage, seed):
@@ -73,7 +76,13 @@ def _compute_balanced_class_weights(labels, num_labels):
 
 
 class PerspectivistEncoder():
-    def __init__(self, model_identifier, persp_dataset, label):
+    def __init__(self, model_identifier, persp_dataset, label, *, result_metadata=None):
+        self.result_metadata = dict(result_metadata or {})
+        self.persp_dataset = retain_selection(persp_dataset)
+        self.last_run = None
+        self.last_runs = {}
+        self.last_run_error = None
+        self._initialization_seed = config.seed
         # Seed before loading the classification head
         set_seed(config.seed)
 
@@ -90,10 +99,9 @@ class PerspectivistEncoder():
         self.output_path = config.prediction_dir
     
         self.tokenizer = AutoTokenizer.from_pretrained(model_identifier)
-        if self.dataset == "DICES-350":
-            self.model = AutoModelForSequenceClassification.from_pretrained(model_identifier, num_labels=4)
-        else:
-            self.model = AutoModelForSequenceClassification.from_pretrained(model_identifier, num_labels=2)
+        self.model = AutoModelForSequenceClassification.from_pretrained(
+            model_identifier, num_labels=len(persp_dataset.labels[label]),
+        )
 
 
     def train(self, *, validation_percentage=None):
@@ -104,9 +112,11 @@ class PerspectivistEncoder():
         """
         if validation_percentage is None:
             validation_percentage = config.validation_percentage
+        self._validation_seed = config.seed
         train_indices, validation_indices = _split_training_indices(
-            self.training_split.annotation, validation_percentage, config.seed,
+            self.training_split.annotation, validation_percentage, self._validation_seed,
         )
+        self._training_started_at = now()
         # Seed both that initialization and the subsequent training stage
         set_seed(config.seed)
         self.__add_special_tokens_to_tokenizer()
@@ -167,15 +177,44 @@ class PerspectivistEncoder():
             print("Selected epoch:", best_epoch,
                   f"| {metric_key}:", trainer.state.best_metric)
             print("Selected checkpoint:", trainer.state.best_model_checkpoint)
+        self._training_finished_at = now()
+        self._training_details = {'loss':'focal-weighted-cross-entropy','gamma':5.0,'alpha':0.2,
+                                  'class_weights':class_weights.tolist()}
+        self._validation_details = {
+            "unit": "annotation",
+            "fraction": validation_percentage,
+            "training_instances": len(train_dataset),
+            "validation_instances": len(validation_dataset),
+        }
         return trainer
     
 
-    def predict(self, trainer):
+    def predict(self, trainer, *, result_metadata=None, record_run=True):
+        self.last_run, self.last_runs, self.last_run_error = None, {}, None
+        training = training_parameters(trainer)
+        if hasattr(self, '_training_details'):
+            training['loss'] = self._training_details
+        if hasattr(self, '_validation_details'):
+            training['validation'] = self._validation_details
+        context = begin_model_run(
+            self, self.persp_dataset, method='perspectivist-encoder',
+            representation='user-id+traits' if self.named else 'user-id', family='encoder',
+            seed=getattr(getattr(trainer, 'args', None), 'seed', None), training=training,
+            inference={'padding':config.padding,'truncation':config.truncation,'max_length':config.max_length,
+                       'prediction_postprocessing':'argmax'}, result_metadata=result_metadata,
+            execution_details={'initialization_seed':getattr(self,'_initialization_seed',None),
+                               'validation_seed':getattr(self,'_validation_seed',None),
+                               'training_started_at':getattr(self,'_training_started_at',None),
+                               'training_finished_at':getattr(self,'_training_finished_at',None)},
+        ) if record_run else None
+        if context is not None:
+            context['model_revision'] = model_revision(getattr(trainer,'model',None)) or context['model_revision']
         test_data, ids = self.__generate_data(self.test_split)
         predictions = trainer.predict(test_data)
         if not os.path.exists(config.prediction_dir): 
             os.makedirs(config.prediction_dir)  
-        with open(config.prediction_dir+"/predictions_%s_%s_%s_%s.csv" % (self.dataset, self.named, self.user_adaptation, self.extended), "w") as fo:
+        prediction_path = config.prediction_dir+"/predictions_%s_%s_%s_%s.csv" % (self.dataset, self.named, self.user_adaptation, self.extended)
+        with open(prediction_path, "w") as fo:
             writer = csv.DictWriter(
                 fo,
                 fieldnames=[
@@ -190,6 +229,8 @@ class PerspectivistEncoder():
                     "text_id": id[1],
                     "predictions": pred
                 })
+
+        finish_model_run(self, context, prediction_path)
 
 
     def __generate_data(self, split):
