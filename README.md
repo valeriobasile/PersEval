@@ -171,7 +171,7 @@ A label rule is one of:
 
 A trait rule is `{"column": c}`, plus `"values": {...}` (values not in the table become `UNK`), `"integer": True`, `"lowercase": True` or `"age_to_generation": True`. The generation assumes the annotation was done in 2022; give the year instead of `True` otherwise, e.g. `"age_to_generation": 2020`.
 
-Rows without any text are dropped, and a text field that is empty in some rows (e.g. the first turn of a conversation) is shown as an empty string. Wrong column names raise an error that lists the available columns. Loading warns about annotations that repeat an (annotator, text) pair, text ids that never repeat and trait values that differ only in case.
+An empty text field (e.g. the first turn of a conversation, or the 50 TAS tweets whose text was not released) is shown as an empty string; the row is kept. Wrong column names raise an error that lists the available columns. Loading warns about annotations that repeat an (annotator, text) pair, text ids that never repeat and trait values that differ only in case.
 
 ## 🏆 Leaderboard
 

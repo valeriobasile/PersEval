@@ -431,7 +431,7 @@ class ConfigDataset(PerspectivistDataset):
         self._check_columns(df)
         df = df.dropna(subset=[c for rule in spec["labels"].values() for c in self._label_columns(rule)])
         text_columns = list(spec["text_columns"].values())
-        df = df.dropna(subset=text_columns, how="all")
+        # kept even without any text (e.g. the TAS tweets whose text was not released)
         df[text_columns] = df[text_columns].fillna("")
 
         self.key_user = spec["annotator_column"]

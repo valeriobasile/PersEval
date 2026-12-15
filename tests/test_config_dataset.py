@@ -69,6 +69,14 @@ def test_columns_text_ids_and_labels(toy):
     assert dataset.label == "positive"
 
 
+def test_row_without_text_is_kept_with_empty_text(tmp_path, monkeypatch):
+    path = tmp_path / "toy.csv"
+    write_csv(path, ROWS + [("a3", "c3", "s1", None, 5, "male", "30", "White")])
+    monkeypatch.setitem(config.dataset_specs, "TOY", spec(path))
+    dataset = ConfigDataset("TOY")
+    assert dataset.read_text(rows_of(dataset)[("a3", "c3_s1")]) == {"response": ""}
+
+
 def test_traits(toy):
     dataset = toy()
     rows = rows_of(dataset)
