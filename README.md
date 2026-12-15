@@ -146,36 +146,7 @@ dataset = perseval.download_and_split("mydata", user_adaptation="test")
 
 Assigning to `config.dataset_specs` adds the dataset for the current session; to make it permanent, add the entry to `perseval/config.py`.
 
-The same entry can be written in a YAML file, which needs no Python and also works when PersEval is installed with `pip`:
-
-```yaml
-MYDATA:
-  source:
-    csv: mydata.csv
-  annotator_column: annotator
-  text_id_column: text_id
-  text_columns:
-    text: text
-  labels:
-    offensive:
-      column: score
-      positive_if_at_least: 3
-  traits:
-    Generation:
-      column: age
-      age_to_generation: true
-```
-
-```python
-import perseval
-
-perseval.add_dataset("mydata.yaml")
-dataset = perseval.download_and_split("mydata", user_adaptation="test")
-```
-
-A file can describe several datasets, one under each name. Relative paths are read from the folder of the YAML file. `prepare` is only available in Python.
-
-The keys are the same in Python and in YAML:
+The keys of an entry are:
 
 | Key | Value |
 | ------------- | ------------- |

@@ -1,5 +1,4 @@
 import logging
-import textwrap
 
 import pandas as pd
 import pytest
@@ -252,62 +251,3 @@ def test_old_class_names_still_work(tmp_path, monkeypatch):
     monkeypatch.setitem(config.dataset_specs, "DICES", spec(path))
     dataset = data_module.DICES("positive")
     assert isinstance(dataset, ConfigDataset) and dataset.name == "DICES"
-
-
-TOY_YAML = textwrap.dedent("""\
-    TOY:
-      source:
-        csv: toy.csv
-      annotator_column: annotator
-      text_id_column: [context, speaker]
-      text_columns:
-        response: response
-      labels:
-        positive:
-          column: score
-          values: {1: 0, 2: 0, 3: 0, 4: 1, 5: 1}
-      traits:
-        Generation:
-          column: age
-          age_to_generation: true
-      missing_values: [DATA_EXPIRED]
-      drop_duplicate_annotations: true
-    """)
-
-
-@pytest.fixture
-def isolated_config(monkeypatch):
-    monkeypatch.setattr(config, "dataset_specs", dict(config.dataset_specs))
-    monkeypatch.setattr(config, "dataset_label", dict(config.dataset_label))
-
-
-def test_dataset_from_a_yaml_file(tmp_path, monkeypatch, isolated_config):
-    write_csv(tmp_path / "toy.csv")
-    (tmp_path / "toy.yaml").write_text(TOY_YAML)
-    monkeypatch.chdir(tmp_path)
-    assert perseval.add_dataset("toy.yaml") == ["TOY"]
-    monkeypatch.chdir(tmp_path.parent)
-    assert "toy" in perseval.available_datasets()
-    assert config.dataset_label["TOY"] == "positive"
-    dataset = perseval.download("toy")
-    rows = rows_of(dataset)
-    assert dataset.read_labels(rows[("a1", "c1_s1")]) == {"positive": 1}
-    assert dataset.read_traits(rows[("a2", "c1_s2")]) == {"Generation": "Boomer"}
-
-
-def test_yaml_entry_must_be_under_its_name(tmp_path, isolated_config):
-    path = tmp_path / "toy.yaml"
-    path.write_text("source:\n  csv: toy.csv\nannotator_column: annotator\n")
-    with pytest.raises(ValueError, match="under its name"):
-        perseval.add_dataset(path)
-
-
-def test_yaml_entry_is_checked_before_it_is_added(tmp_path, isolated_config):
-    path = tmp_path / "toy.yaml"
-    path.write_text("TOY:\n  source:\n    csv: toy.csv\n")
-    with pytest.raises(ValueError, match="TOY has no annotator_column"):
-        perseval.add_dataset(path)
-    path.write_text(TOY_YAML.replace("source:\n    csv: toy.csv", "source: toy.csv"))
-    with pytest.raises(ValueError, match="must name its type"):
-        perseval.add_dataset(path)
-    assert "TOY" not in config.dataset_specs

@@ -6,7 +6,6 @@ import copy
 
 from tqdm import tqdm
 import numpy as np
-import yaml
 from datasets import Dataset, load_dataset, concatenate_datasets, load_from_disk
 
 from . import config
@@ -599,23 +598,6 @@ def __getattr__(name):
 def _all_datasets():
     specs = {name.lower(): partial(ConfigDataset, name) for name in config.dataset_specs}
     return {**specs, **_DATASETS}
-
-def add_dataset(path):
-    """Add the datasets described in a YAML file and return their names."""
-    path = Path(path).expanduser().resolve()
-    with open(path, encoding="utf-8") as f:
-        specs = yaml.safe_load(f)
-    if not isinstance(specs, dict) or "source" in specs:
-        raise ValueError(f"{path} must describe each dataset under its name: a line 'MYDATA:' "
-                         "followed by the indented keys.")
-    for name, spec in specs.items():
-        ConfigDataset.check_spec(name, spec)
-        for key in ("csv", "disk"):
-            if key in spec["source"] and "://" not in spec["source"][key]:
-                spec["source"][key] = str(path.parent / Path(spec["source"][key]).expanduser())
-    config.dataset_specs.update(specs)
-    config.dataset_label.update({name: next(iter(spec["labels"])) for name, spec in specs.items()})
-    return list(specs)
 
 def available_datasets():
     """Return the names of all available datasets."""
