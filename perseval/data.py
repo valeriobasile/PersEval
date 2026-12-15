@@ -10,6 +10,7 @@ import yaml
 from datasets import Dataset, load_dataset, concatenate_datasets, load_from_disk
 
 from . import config
+from .results.context import capture_split
 from .splitting import auto_split
 
 import os
@@ -53,6 +54,11 @@ class PerspectivistDataset:
         self.key_group = None
         self.split_report = None
         
+    def save_result_context(self, path, *, label=None):
+        """Persist JSON test/split context for later offline custom-prediction export."""
+        from .results.context import save_context
+        return save_context(self, path, label=label)
+
     def available_labels(self):
         """Return the labels available for this dataset."""
         return list(self.labels.keys())
@@ -92,6 +98,7 @@ class PerspectivistDataset:
 
         return description
 
+    @capture_split
     def get_splits(self, extended, user_adaptation, named, baseline=False):
         if not user_adaptation in [False, "train", "test"]:
             raise Exception(

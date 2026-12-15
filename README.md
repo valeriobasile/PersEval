@@ -86,7 +86,7 @@ These targets live in `config.auto_split`.
 
 ## 🗃️ Datasets
 
-The library comes with eight datasets. 
+The library comes with eight datasets.
 
 
 | Dataset  | Reference | Task| #Annotators | Metadata | 
@@ -96,9 +96,9 @@ The library comes with eight datasets.
 | MHS | [Sachdeva et al. 2022](https://aclanthology.org/2022.nlperspectives-1.11/)  | Hate Speech | 7,912 | Gender, Age/Generation, Education, Income, Ideology | 
 | MD-Agreement |[Leonaredlli et al. 2022](https://aclanthology.org/2023.semeval-1.314/)  | Offensiveness | 819 | --- | 
 |Dices | [Aroyo et al. 2024](https://proceedings.neurips.cc/paper_files/paper/2023/hash/a74b697bce4cac6c91896372abaa8863-Abstract-Datasets_and_Benchmarks.html)  | AI Safety | 123 | Gender, Age/Generation, Education, Ethinicity | 
-| TAS | [Kern et al. 2023](https://aclanthology.org/2023.findings-emnlp.992/) | Hate speech, Offensive language | 1,807 | Annotation condition, Age/Generation, Education, Party | 
-| ConvAbuse | [Cercas Curry et al. 2021](https://aclanthology.org/2021.emnlp-main.587/) | Abuse towards conversational agents | 8 | --- | 
-| CSC | [Jang and Frassinelli 2024](https://aclanthology.org/2024.naacl-long.238/) | Sarcasm | 838 | Gender, Age/Generation, Ethnicity | 
+| TAS | [Kern et al. 2023](https://aclanthology.org/2023.findings-emnlp.992/) | Hate speech, Offensive language | 1,807 | Annotation condition, Age/Generation, Education, Party |
+| ConvAbuse | [Cercas Curry et al. 2021](https://aclanthology.org/2021.emnlp-main.587/) | Abuse towards conversational agents | 8 | --- |
+| CSC | [Jang and Frassinelli 2024](https://aclanthology.org/2024.naacl-long.238/) | Sarcasm | 838 | Gender, Age/Generation, Ethnicity |
 
 BREXIT, EPIC, MHS and TAS are directly loaded from Hugging Face, ConvAbuse and CSC from a fixed commit of their GitHub repositories, while DICES and MD-Agreement are loaded from the directory configured through the `PERSEVAL_DATA_DIR` environment variable (`./data` by default).
 
@@ -202,6 +202,34 @@ A trait rule is `{"column": c}`, plus `"values": {...}` (values not in the table
 
 Rows without any text are dropped, and a text field that is empty in some rows (e.g. the first turn of a conversation) is shown as an empty string. Wrong column names raise an error that lists the available columns. Loading warns about annotations that repeat an (annotator, text) pair, text ids that never repeat and trait values that differ only in case.
 
+## 🏆 Leaderboard
+
+Published experimental results are available on the
+[PersEval leaderboard](https://icperspectivismo.github.io/PersEval-experimental-results/),
+maintained in the [PersEval-experimental-results](https://github.com/ICperspectivismo/PersEval-experimental-results/) repository.
+
+## Download experimental results
+
+After prediction, you can explicitly export a portable result bundle:
+
+```python
+model.predict(trainer)
+run = model.last_run
+bundle = run.export_result(output_dir="exports/")
+```
+
+The `.perseval-result.tar.gz` file is saved under `exports/` and can be imported
+into [PersEval-experimental-results](https://github.com/ICperspectivismo/PersEval-experimental-results/). Export is optional and does not upload results.
+
+In Google Colab, download the file to your computer:
+
+```python
+from google.colab import files
+files.download(str(bundle))
+```
+
+See the [export guide](docs/result-export.md) for more options.
+
 ## 📈 Metrics
 
 We require models to output a **label** for each **<user, text> tuple**. Starting from these prediction, we compute standard classification metrics. Specifically precision, recall and F1 scores for each class, as well as their macro- and micro-average. This same metrics are computed also at more fine-grained levels: 
@@ -217,6 +245,13 @@ We fine-tuned RoBERTa, customized implementing Focal Loss.
 
 We added annotators' identifiers and their traits to the text embedding as a special token. The model input thus concatenates the annotator id, a special token for each of the annotator's traits, and the input text to classify. 
 The model is then trained with a classification head to predict the binary label.
+
+Encoder training holds out 10% of training instances (user–text annotations) for
+validation, using `config.seed`. The fraction is configurable through
+`config.validation_percentage` or `model.train(validation_percentage=0.1)`.
+The checkpoint with the highest validation F1 is restored at the end of training
+(positive-class F1 for binary datasets, macro-F1 for multiclass datasets).
+Final metrics are computed on the test set using that model.
 
 ### Decoder-based 
 We chose open-source models of medium size: Mixtral-8 7B and Llama-3.1 8B, both instruction tuned. We considered three possible settings: 
