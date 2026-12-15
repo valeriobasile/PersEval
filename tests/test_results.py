@@ -216,17 +216,13 @@ def test_context_detects_test_fingerprint_tampering(dataset):
 
 
 def test_export_captures_automatic_split_settings(monkeypatch, tmp_path, make_run):
-    class Rows(list):
-        def __getitem__(self, key):
-            if isinstance(key, str):
-                return [row[key] for row in self]
-            return super().__getitem__(key)
-
-    rows = Rows(
-        {'annotators': user, 'text_id': text, 'annotations': text % 2, 'text': str(text)}
+    md = tmp_path / 'data' / 'MD-Agreement_dataset' / 'MD_agreement.csv'
+    md.parent.mkdir(parents=True)
+    pd.DataFrame(
+        {'annotators': user, 'text_id': text, 'annotations': text % 2, 'text': f'text {text}'}
         for user in range(5) for text in range(20)
-    )
-    monkeypatch.setattr('perseval.data.load_dataset', lambda *args, **kwargs: {'train': rows})
+    ).to_csv(md, index=False)
+    monkeypatch.setenv('PERSEVAL_DATA_DIR', str(tmp_path / 'data'))
     monkeypatch.setattr(config, 'seed', 123)
     settings = {**config.auto_split, 'adaptation_fraction': 0.15}
     monkeypatch.setattr(config, 'auto_split', settings.copy())
